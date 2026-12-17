@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Espace Révisions</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Patrick+Hand&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+  <!-- Supabase & PDF.js (pour importer tes cours en PDF directement) -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Barre latérale style Notion -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">Mes Révisions</span>
+        </div>
+        <button id="mobile-close-sidebar" class="icon-btn mobile-only" aria-label="Fermer le menu">✕</button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span>📊</span> Tableau de bord
+        </button>
+        <button class="nav-item" data-view="exercises">
+          <span>✍️</span> Exercices IA
+        </button>
+        <button class="nav-item" data-view="weakpoints">
+          <span>🎯</span> Points faibles
+          <span id="weakpoints-badge" class="badge-pill hidden">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <span>MES MATIÈRES</span>
+          <button id="btn-open-subject-modal" class="mini-add-btn" title="Ajouter une matière">+</button>
+        </div>
+        <div id="sidebar-subjects" class="subject-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-open-settings" class="settings-btn">
+          <span id="sync-dot" class="sync-dot local"></span>
+          <span id="sync-label">Mode local • Configurer</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Zone principale sur fond tableau blanc quadrillé -->
+    <main class="main-canvas">
+      <header class="mobile-topbar mobile-only">
+        <button id="mobile-open-sidebar" class="btn btn-outline">☰ Menu</button>
+        <span class="brand-title">Mes Révisions</span>
+      </header>
+
+      <div id="main-view" class="main-content"></div>
+    </main>
+  </div>
+
+  <!-- Modale : Nouvelle matière -->
+  <div id="modal-subject" class="modal-backdrop hidden">
+    <div class="modal-card paper-card">
+      <div class="modal-header">
+        <h3>Nouvelle matière</h3>
+        <button class="icon-btn" data-close-modal="modal-subject">✕</button>
+      </div>
+      <form id="form-subject" class="stack-md">
+        <label class="field">
+          <span>Nom de la matière</span>
+          <input type="text" id="input-subject-name" placeholder="Ex : Histoire Ancienne" required />
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Couleur d'accent</span>
+            <select id="input-subject-color">
+              <option value="green">Vert sauge</option>
+              <option value="blue">Bleu clair</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Date d'examen (optionnel)</span>
+            <input type="date" id="input-subject-exam" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" data-close-modal="modal-subject">Annuler</button>
+          <button type="submit" class="btn btn-green">Créer la matière</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modale : Paramètres Supabase & Gemini -->
+  <div id="modal-settings" class="modal-backdrop hidden">
+    <div class="modal-card paper-card modal-lg">
+      <div class="modal-header">
+        <h3>Connexions (Supabase & IA)</h3>
+        <button class="icon-btn" data-close-modal="modal-settings">✕</button>
+      </div>
+
+      <form id="form-settings" class="stack-md">
+        <div class="callout callout-blue">
+          Tes clés sont enregistrées uniquement dans ce navigateur (<code>localStorage</code>) et ne sont jamais envoyées sur GitHub.
+        </div>
+
+        <label class="field">
+          <span>Clé API Gemini (pour générer et corriger les exercices)</span>
+          <input type="password" id="cfg-gemini-key" placeholder="AIza..." />
+        </label>
+
+        <hr class="divider" />
+
+        <label class="field">
+          <span>URL du projet Supabase</span>
+          <input type="url" id="cfg-supabase-url" placeholder="https://xxxxx.supabase.co" />
+        </label>
+
+        <label class="field">
+          <span>Clé publique (anon / publishable key) Supabase</span>
+          <input type="password" id="cfg-supabase-key" placeholder="eyJhbGciOi..." />
+        </label>
+
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-blue">Enregistrer la configuration</button>
+        </div>
+      </form>
+
+      <div id="auth-block" class="auth-block hidden">
+        <hr class="divider" />
+        <h4>Compte Supabase (synchronisation cloud)</h4>
+        <div id="auth-logged-out" class="stack-sm">
+          <div class="grid-2">
+            <input type="email" id="auth-email" placeholder="ton.email@exemple.com" />
+            <input type="password" id="auth-password" placeholder="Mot de passe (6+ car.)" />
+          </div>
+          <div class="row-gap">
+            <button type="button" id="btn-auth-login" class="btn btn-green">Se connecter</button>
+            <button type="button" id="btn-auth-signup" class="btn btn-outline">Créer mon compte</button>
+          </div>
+        </div>
+        <div id="auth-logged-in" class="row-between hidden">
+          <span id="auth-user-email" class="muted"></span>
+          <button type="button" id="btn-auth-logout" class="btn btn-outline">Se déconnecter</button>
+        </div>
+      </div>
+
+      <hr class="divider" />
+      <div class="row-between">
+        <span class="muted">Sauvegarde de secours (fichier JSON)</span>
+        <button type="button" id="btn-export-json" class="btn btn-outline btn-sm">Exporter mes cours</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="app.js"></script>
+</body>
+</html>
