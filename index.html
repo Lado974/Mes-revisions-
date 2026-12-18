@@ -8,13 +8,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Patrick+Hand&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
-  <!-- Supabase & PDF.js (pour importer tes cours en PDF directement) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
-    <!-- Barre latérale style Notion -->
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <div class="brand">
@@ -45,7 +43,10 @@
         <div id="sidebar-subjects" class="subject-list"></div>
       </div>
 
-      <div class="sidebar-footer">
+      <div class="sidebar-footer stack-sm">
+        <button id="btn-drive-sync" class="btn btn-green btn-sm hidden" style="width:100%;">
+          🔄 Synchroniser Drive
+        </button>
         <button id="btn-open-settings" class="settings-btn">
           <span id="sync-dot" class="sync-dot local"></span>
           <span id="sync-label">Mode local • Configurer</span>
@@ -53,7 +54,6 @@
       </div>
     </aside>
 
-    <!-- Zone principale sur fond tableau blanc quadrillé -->
     <main class="main-canvas">
       <header class="mobile-topbar mobile-only">
         <button id="mobile-open-sidebar" class="btn btn-outline">☰ Menu</button>
@@ -97,11 +97,11 @@
     </div>
   </div>
 
-  <!-- Modale : Paramètres Supabase & Gemini -->
+  <!-- Modale : Paramètres Supabase, Gemini & Google Drive -->
   <div id="modal-settings" class="modal-backdrop hidden">
     <div class="modal-card paper-card modal-lg">
       <div class="modal-header">
-        <h3>Connexions (Supabase & IA)</h3>
+        <h3>Connexions (Supabase, IA & Drive)</h3>
         <button class="icon-btn" data-close-modal="modal-settings">✕</button>
       </div>
 
@@ -111,7 +111,7 @@
         </div>
 
         <label class="field">
-          <span>Clé API Gemini (pour générer et corriger les exercices)</span>
+          <span>Clé API Gemini (exercices & comparaison de cours)</span>
           <input type="password" id="cfg-gemini-key" placeholder="AIza..." />
         </label>
 
@@ -123,8 +123,20 @@
         </label>
 
         <label class="field">
-          <span>Clé publique (anon / publishable key) Supabase</span>
-          <input type="password" id="cfg-supabase-key" placeholder="eyJhbGciOi..." />
+          <span>Clé publique (publishable / anon) Supabase</span>
+          <input type="password" id="cfg-supabase-key" placeholder="sb_publishable_... ou eyJ..." />
+        </label>
+
+        <hr class="divider" />
+
+        <label class="field">
+          <span>URL Web App Google Apps Script (optionnel — pour le bouton Synchroniser Drive)</span>
+          <input type="url" id="cfg-drive-sync-url" placeholder="https://script.google.com/macros/s/.../exec" />
+        </label>
+
+        <label class="field">
+          <span>Clé secrète de synchro Drive (doit correspondre à SYNC_SECRET)</span>
+          <input type="password" id="cfg-drive-sync-secret" placeholder="Mot de passe choisi dans Apps Script" />
         </label>
 
         <div class="modal-actions">

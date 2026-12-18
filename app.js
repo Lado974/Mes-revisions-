@@ -1,5 +1,5 @@
 /* ============================================================================
-   ESPACE RÉVISIONS — Logique complète (Supabase + LocalStorage + Gemini API)
+   ESPACE RÉVISIONS — Supabase + Google Drive (Onglets & Visionneuse) + Gemini
    ============================================================================ */
 
 if (window.pdfjsLib) {
@@ -18,21 +18,33 @@ const STATUS_LABELS = {
   reviewed: 'Lu & fiché',
 };
 
+const CATEGORY_LABELS = {
+  slides: 'Diapos / PPT',
+  pdf_prof: 'PDF Prof',
+  doc_prof: 'Cours distanciel',
+  fiche_externe: 'Fiche PDF',
+};
+
 const state = {
   config: loadConfig(),
   supabase: null,
   user: null,
   subjects: [],
   chapters: [],
+  resources: [],
   weakPoints: [],
   activeView: 'dashboard', // 'dashboard' | 'subject' | 'exercises' | 'weakpoints'
   activeSubjectId: null,
+  activeSubjectTab: 'course', // 'course' | 'supports' | 'fiches'
   activeChapterId: null,
-  // État de la session d'exercices en cours
+  activeResourceId: null,
+  showExtractedText: false,
+  syncingDrive: false,
   quiz: {
     subjectId: '',
     chapterIds: [],
-    mode: 'qcm', // 'qcm' | 'chrono' | 'open' | 'plan' | 'weakpoints'
+    resourceIds: [],
+    mode: 'qcm', // 'qcm' | 'chrono' | 'open' | 'plan' | 'gaps' | 'weakpoints'
     loading: false,
     items: [],
     answers: {},
@@ -61,18 +73,22 @@ function toast(msg) {
   el.className = 'toast';
   el.textContent = msg;
   box.appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), 3800);
 }
 
 function loadConfig() {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEYS.CONFIG)) || {
-      supabaseUrl: '',
-      supabaseKey: '',
-      geminiKey: '',
-    };
+    return (
+      JSON.parse(localStorage.getItem(STORAGE_KEYS.CONFIG)) || {
+        supabaseUrl: '',
+        supabaseKey: '',
+        geminiKey: '',
+        driveSyncUrl: '',
+        driveSyncSecret: '',
+      }
+    );
   } catch {
-    return { supabaseUrl: '', supabaseKey: '', geminiKey: '' };
+    return { supabaseUrl: '', supabaseKey: '', geminiKey: '', driveSyncUrl: '', driveSyncSecret: '' };
   }
 }
 
@@ -86,6 +102,7 @@ function saveLocalData() {
     JSON.stringify({
       subjects: state.subjects,
       chapters: state.chapters,
+      resources: state.resources,
       weakPoints: state.weakPoints,
     })
   );
@@ -97,35 +114,39 @@ function loadLocalData() {
     if (raw && Array.isArray(raw.subjects)) {
       state.subjects = raw.subjects;
       state.chapters = raw.chapters || [];
+      state.resources = raw.resources || [];
       state.weakPoints = raw.weakPoints || [];
       return;
     }
   } catch {
     /* ignore */
   }
-  // Données d'exemple initiales pour tester immédiatement
   const subId = uid();
-  state.subjects = [
-    { id: subId, name: 'Histoire Ancienne', color: 'green', exam_date: '' },
-  ];
+  state.subjects = [{ id: subId, name: 'Histoire Ancienne', color: 'green', exam_date: '' }];
   state.chapters = [
     {
       id: uid(),
       subject_id: subId,
       title: 'Chapitre 1 — La démocratie athénienne (Ve s. av. J.-C.)',
       content:
-        "Clisthène réforme Athènes en 508-507 av. J.-C. en créant 10 tribus mêlant citoyens de la ville, de la côte et de l'intérieur (isonomie).\n\nInstitutions principales :\n- L'Ecclésia (assemblée des citoyens) vote les lois, la guerre et la paix sur la Pnyx.\n- La Boulè (500 membres tirés au sort) prépare les décrets.\n- L'Héliée (tribunal populaire de 6000 juges).\n- Les 10 stratèges sont élus chaque année (Périclès est réélu de 443 à 429 av. J.-C.).\n\nPériclès instaure le misthos (indemnité journalière) pour permettre aux plus modestes de participer à la vie civique, et en 451 av. J.-C. la loi restreignant la citoyenneté aux enfants nés de père et de mère athéniens.",
+        "Clisthène réforme Athènes en 508-507 av. J.-C. en créant 10 tribus (isonomie).\nInstitutions : Ecclésia (assemblée), Boulè (500 membres), Héliée (tribunal populaire), 10 stratèges élus.\nPériclès instaure le misthos et la loi de 451 av. J.-C. sur la double ascendance athénienne.",
+      kind: 'course',
       status: 'in_progress',
       best_score: 0,
     },
   ];
+  state.resources = [];
   state.weakPoints = [];
   saveLocalData();
 }
 
-/* --- Calcul de la progression réelle ---
-   50 % pour la lecture/fichage + 50 % pour la validation en exercice.
-   Un chapitre n'atteint 100 % que lorsqu'il est lu ET validé à 100 % en pratique. */
+/* --- Progression réelle (uniquement basée sur les chapitres 'course') --- */
+function getCourseChapters(subjectId = null) {
+  return state.chapters.filter(
+    (c) => (c.kind || 'course') === 'course' && (!subjectId || c.subject_id === subjectId)
+  );
+}
+
 function getChapterProgress(ch) {
   const readingMap = { todo: 0, in_progress: 25, reviewed: 50 };
   const reading = readingMap[ch.status] ?? 0;
@@ -134,16 +155,15 @@ function getChapterProgress(ch) {
 }
 
 function getSubjectProgress(subjectId) {
-  const list = state.chapters.filter((c) => c.subject_id === subjectId);
+  const list = getCourseChapters(subjectId);
   if (!list.length) return 0;
-  const total = list.reduce((sum, c) => sum + getChapterProgress(c), 0);
-  return Math.round(total / list.length);
+  return Math.round(list.reduce((sum, c) => sum + getChapterProgress(c), 0) / list.length);
 }
 
 function getGlobalProgress() {
-  if (!state.chapters.length) return 0;
-  const total = state.chapters.reduce((sum, c) => sum + getChapterProgress(c), 0);
-  return Math.round(total / state.chapters.length);
+  const list = getCourseChapters();
+  if (!list.length) return 0;
+  return Math.round(list.reduce((sum, c) => sum + getChapterProgress(c), 0) / list.length);
 }
 
 function daysUntil(dateStr) {
@@ -188,18 +208,24 @@ async function initSupabase() {
 
 async function fetchCloudData() {
   if (!state.supabase || !state.user) return;
-  const [subRes, chRes, wpRes] = await Promise.all([
+  const [subRes, chRes, resRes, wpRes] = await Promise.all([
     state.supabase.from('subjects').select('*').order('created_at', { ascending: true }),
-    state.supabase.from('chapters').select('*').order('updated_at', { ascending: true }),
+    state.supabase
+      .from('chapters')
+      .select('*')
+      .order('sort_order', { ascending: true })
+      .order('updated_at', { ascending: true }),
+    state.supabase.from('resources').select('*').order('title', { ascending: true }),
     state.supabase.from('weak_points').select('*').order('created_at', { ascending: false }),
   ]);
 
   if (subRes.error || chRes.error || wpRes.error) {
-    toast('Erreur de chargement Supabase. Vérifie ton script SQL.');
+    toast('Erreur chargement Supabase : ' + (subRes.error || chRes.error || wpRes.error).message);
     return;
   }
   state.subjects = subRes.data || [];
   state.chapters = chRes.data || [];
+  state.resources = resRes.error ? [] : resRes.data || [];
   state.weakPoints = wpRes.data || [];
 }
 
@@ -214,12 +240,10 @@ function updateSyncIndicator() {
   const loggedOut = document.getElementById('auth-logged-out');
   const loggedIn = document.getElementById('auth-logged-in');
   const emailEl = document.getElementById('auth-user-email');
+  const driveBtn = document.getElementById('btn-drive-sync');
 
-  if (state.supabase) {
-    authBlock.classList.remove('hidden');
-  } else {
-    authBlock.classList.add('hidden');
-  }
+  authBlock.classList.toggle('hidden', !state.supabase);
+  driveBtn.classList.toggle('hidden', !state.config.driveSyncUrl);
 
   if (isCloudReady()) {
     dot.className = 'sync-dot cloud';
@@ -235,17 +259,42 @@ function updateSyncIndicator() {
   }
 }
 
-/* --- CRUD Données (Cloud Supabase ou LocalStorage transparent) --- */
+/* --- Déclenchement synchro Drive depuis le site --- */
+async function triggerDriveSync() {
+  if (!state.config.driveSyncUrl || state.syncingDrive) return;
+  const btn = document.getElementById('btn-drive-sync');
+  state.syncingDrive = true;
+  btn.disabled = true;
+  btn.textContent = '⏳ Synchro Drive + Tri IA...';
+
+  try {
+    const res = await fetch(state.config.driveSyncUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ secret: state.config.driveSyncSecret || '' }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Échec de la synchronisation.');
+    await fetchCloudData();
+    renderAll();
+    toast(
+      `Drive synchronisé : ${data.sortedFromInbox || 0} trié(s) par IA, ${data.chapters || 0} onglet(s), ${data.resources || 0} support(s).`
+    );
+  } catch (err) {
+    toast('Erreur synchro Drive : ' + err.message);
+  } finally {
+    state.syncingDrive = false;
+    btn.disabled = false;
+    btn.textContent = '🔄 Synchroniser Drive';
+  }
+}
+
+/* --- CRUD Données --- */
 async function createSubject(name, color, examDate) {
   if (isCloudReady()) {
     const { data, error } = await state.supabase
       .from('subjects')
-      .insert({
-        user_id: state.user.id,
-        name,
-        color,
-        exam_date: examDate || null,
-      })
+      .insert({ user_id: state.user.id, name, color, exam_date: examDate || null })
       .select()
       .single();
     if (error) return toast('Erreur Supabase : ' + error.message);
@@ -261,47 +310,34 @@ async function createSubject(name, color, examDate) {
 }
 
 async function deleteSubject(subjectId) {
-  if (!confirm('Supprimer cette matière et tous ses chapitres ?')) return;
+  if (!confirm('Supprimer cette matière et ses données locales/Supabase (tes fichiers Drive ne seront pas touchés) ?')) return;
   if (isCloudReady()) {
     const { error } = await state.supabase.from('subjects').delete().eq('id', subjectId);
     if (error) return toast('Erreur suppression : ' + error.message);
   }
   state.subjects = state.subjects.filter((s) => s.id !== subjectId);
   state.chapters = state.chapters.filter((c) => c.subject_id !== subjectId);
+  state.resources = state.resources.filter((r) => r.subject_id !== subjectId);
   state.weakPoints = state.weakPoints.filter((w) => w.subject_id !== subjectId);
   if (!isCloudReady()) saveLocalData();
   state.activeView = 'dashboard';
   state.activeSubjectId = null;
-  state.activeChapterId = null;
   renderAll();
 }
 
-async function createChapter(subjectId, title = 'Nouveau chapitre') {
+async function createChapter(subjectId, kind = 'course') {
+  const title = kind === 'fiche' ? 'Nouvelle fiche' : 'Nouveau chapitre';
   if (isCloudReady()) {
     const { data, error } = await state.supabase
       .from('chapters')
-      .insert({
-        user_id: state.user.id,
-        subject_id: subjectId,
-        title,
-        content: '',
-        status: 'todo',
-        best_score: 0,
-      })
+      .insert({ user_id: state.user.id, subject_id: subjectId, title, content: '', kind, status: 'todo', best_score: 0 })
       .select()
       .single();
     if (error) return toast('Erreur : ' + error.message);
     state.chapters.push(data);
     state.activeChapterId = data.id;
   } else {
-    const ch = {
-      id: uid(),
-      subject_id: subjectId,
-      title,
-      content: '',
-      status: 'todo',
-      best_score: 0,
-    };
+    const ch = { id: uid(), subject_id: subjectId, title, content: '', kind, status: 'todo', best_score: 0 };
     state.chapters.push(ch);
     saveLocalData();
     state.activeChapterId = ch.id;
@@ -325,22 +361,19 @@ async function updateChapter(chapterId, patch) {
 }
 
 async function deleteChapter(chapterId) {
-  if (!confirm('Supprimer ce chapitre ?')) return;
+  if (!confirm('Supprimer cet élément ?')) return;
   if (isCloudReady()) {
     const { error } = await state.supabase.from('chapters').delete().eq('id', chapterId);
     if (error) return toast('Erreur : ' + error.message);
   }
   state.chapters = state.chapters.filter((c) => c.id !== chapterId);
   if (!isCloudReady()) saveLocalData();
-  const remaining = state.chapters.filter((c) => c.subject_id === state.activeSubjectId);
-  state.activeChapterId = remaining[0]?.id || null;
+  state.activeChapterId = null;
   renderAll();
 }
 
 async function addWeakPoint({ subjectId, chapterId, question, expectedAnswer, note = '' }) {
-  const exists = state.weakPoints.some((w) => !w.mastered && w.question === question);
-  if (exists) return;
-
+  if (state.weakPoints.some((w) => !w.mastered && w.question === question)) return;
   if (isCloudReady()) {
     const { data, error } = await state.supabase
       .from('weak_points')
@@ -383,10 +416,9 @@ async function toggleWeakPointMastered(wpId) {
   renderAll();
 }
 
-/* --- Extraction de fichiers (.txt, .md, .pdf) --- */
+/* --- Import manuel PDF / TXT / MD --- */
 async function extractTextFromFile(file) {
-  const name = file.name.toLowerCase();
-  if (name.endsWith('.pdf')) {
+  if (file.name.toLowerCase().endsWith('.pdf')) {
     if (!window.pdfjsLib) throw new Error('Librairie PDF indisponible.');
     const buffer = await file.arrayBuffer();
     const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
@@ -401,12 +433,12 @@ async function extractTextFromFile(file) {
   return await file.text();
 }
 
-/* --- Appel API Gemini (génération & correction d'exercices) --- */
+/* --- API Gemini --- */
 async function callGeminiJSON(prompt) {
   const apiKey = state.config.geminiKey?.trim();
   if (!apiKey) {
     openModal('modal-settings');
-    throw new Error('Ajoute ta clé API Gemini dans les Paramètres pour générer des exercices.');
+    throw new Error('Ajoute ta clé API Gemini dans les Paramètres.');
   }
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -415,16 +447,13 @@ async function callGeminiJSON(prompt) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.4,
-        responseMimeType: 'application/json',
-      },
+      generationConfig: { temperature: 0.35, responseMimeType: 'application/json' },
     }),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Erreur Gemini (${res.status}) : vérifie ta clé API. ${errText.slice(0, 120)}`);
+    throw new Error(`Erreur Gemini (${res.status}) : ${errText.slice(0, 120)}`);
   }
 
   const data = await res.json();
@@ -434,26 +463,29 @@ async function callGeminiJSON(prompt) {
 }
 
 async function generateExercises() {
-  const { subjectId, chapterIds, mode } = state.quiz;
+  const { subjectId, chapterIds, resourceIds, mode } = state.quiz;
   const selectedChapters = state.chapters.filter((c) => chapterIds.includes(c.id));
-  const pendingWeakPoints = state.weakPoints.filter(
-    (w) => !w.mastered && (!subjectId || w.subject_id === subjectId)
-  );
+  const selectedResources = state.resources.filter((r) => resourceIds.includes(r.id) && r.extracted_text);
+  const pendingWeakPoints = state.weakPoints.filter((w) => !w.mastered && (!subjectId || w.subject_id === subjectId));
 
   if (mode === 'weakpoints' && !pendingWeakPoints.length) {
     return toast('Aucun point faible à réviser pour cette matière !');
   }
-  if (mode !== 'weakpoints' && !selectedChapters.length) {
-    return toast('Sélectionne au moins un chapitre avec du contenu.');
+  if (mode === 'gaps' && (!selectedChapters.length || !selectedResources.length)) {
+    return toast('Sélectionne au moins 1 chapitre de ton cours ET 1 support prof pour comparer.');
+  }
+  if (mode !== 'weakpoints' && !selectedChapters.length && !selectedResources.length) {
+    return toast('Sélectionne au moins un chapitre ou un support prof.');
   }
 
-  const courseContext = selectedChapters
-    .map((c) => `### ${c.title}\n${c.content || '(chapitre vide)'}`)
-    .join('\n\n')
-    .slice(0, 28000);
+  const myCourseText = selectedChapters.map((c) => `### [MON COURS] ${c.title}\n${c.content || ''}`).join('\n\n');
+  const profText = selectedResources
+    .map((r) => `### [SUPPORT PROF] ${r.title}\n${r.extracted_text || ''}`)
+    .join('\n\n');
+  const combinedContext = (myCourseText + '\n\n' + profText).trim().slice(0, 30000);
 
-  if (mode !== 'weakpoints' && courseContext.replace(/\s+/g, '').length < 40) {
-    return toast('Ajoute d’abord le texte de ton cours dans ce chapitre.');
+  if (mode !== 'weakpoints' && combinedContext.replace(/\s+/g, '').length < 40) {
+    return toast('Les sources sélectionnées ne contiennent pas assez de texte.');
   }
 
   state.quiz.loading = true;
@@ -464,12 +496,33 @@ async function generateExercises() {
   renderMain();
 
   let prompt = '';
-  if (mode === 'qcm' || mode === 'chrono') {
+  if (mode === 'gaps') {
+    prompt = `Tu es un tuteur universitaire. Compare le cours écrit de l'étudiant aux supports fournis par le professeur.
+Identifie précisément les dates, notions, auteurs, événements ou définitions présents dans les SUPPORTS PROFS mais absents ou incomplets dans MON COURS.
+Réponds en JSON strict :
+{
+  "summary": "Bilan concis en 2 phrases de la couverture du cours.",
+  "items": [
+    {
+      "topic": "Titre court de l'élément oublié",
+      "importance": "Essentiel",
+      "missingDetail": "Contenu précis à ajouter dans les notes, tiré du support prof.",
+      "source": "Nom du support prof"
+    }
+  ]
+}
+
+MON COURS :
+${myCourseText.slice(0, 15000)}
+
+SUPPORTS PROFS :
+${profText.slice(0, 15000)}`;
+  } else if (mode === 'qcm' || mode === 'chrono') {
     const focus =
       mode === 'chrono'
         ? 'Focus strict sur les DATES, REPÈRES CHRONOLOGIQUES, PERSONNAGES CLÉS et ÉVÉNEMENTS.'
         : 'Questions de compréhension et de maîtrise précise des notions du cours.';
-    prompt = `Tu es un tuteur universitaire exigeant. Base-toi EXCLUSIVEMENT sur le cours ci-dessous (ne rien inventer hors du cours).
+    prompt = `Tu es un tuteur universitaire exigeant. Base-toi EXCLUSIVEMENT sur les sources ci-dessous.
 ${focus}
 Génère exactement 5 questions QCM en français au format JSON strict :
 {
@@ -478,16 +531,16 @@ Génère exactement 5 questions QCM en français au format JSON strict :
       "question": "Question claire ?",
       "options": ["Choix A", "Choix B", "Choix C", "Choix D"],
       "correctIndex": 0,
-      "explanation": "Explication concise citant l'élément précis du cours."
+      "explanation": "Explication concise citant la source."
     }
   ]
 }
 
-COURS :
-${courseContext}`;
+SOURCES :
+${combinedContext}`;
   } else if (mode === 'open') {
-    prompt = `Tu es un tuteur universitaire. Base-toi EXCLUSIVEMENT sur le cours ci-dessous.
-Génère 3 questions de cours en réponse libre (définition, mécanisme, analyse d'un fait du cours) au format JSON strict :
+    prompt = `Tu es un tuteur universitaire. Base-toi EXCLUSIVEMENT sur les sources ci-dessous.
+Génère 3 questions de cours en réponse libre au format JSON strict :
 {
   "items": [
     {
@@ -497,37 +550,36 @@ Génère 3 questions de cours en réponse libre (définition, mécanisme, analys
   ]
 }
 
-COURS :
-${courseContext}`;
+SOURCES :
+${combinedContext}`;
   } else if (mode === 'plan') {
-    prompt = `Tu es un professeur universitaire. À partir du cours ci-dessous, propose UN sujet de réflexion (dissertation ou synthèse) fidèle au contenu du cours.
+    prompt = `Tu es un professeur universitaire. Propose UN sujet de dissertation ou de synthèse fidèle aux sources ci-dessous.
 Réponds en JSON strict :
 {
   "items": [
     {
       "question": "Intitulé du sujet de plan / problématique",
       "hint": "Piste méthodologique courte (1 phrase)",
-      "expectedPoints": ["Axes et notions incontournables du cours"]
+      "expectedPoints": ["Axes et notions incontournables"]
     }
   ]
 }
 
-COURS :
-${courseContext}`;
+SOURCES :
+${combinedContext}`;
   } else if (mode === 'weakpoints') {
     const wpText = pendingWeakPoints
       .slice(0, 8)
-      .map((w, i) => `${i + 1}. Question ratée : ${w.question} | Réponse attendue : ${w.expected_answer}`)
+      .map((w, i) => `${i + 1}. Question : ${w.question} | Réponse attendue : ${w.expected_answer}`)
       .join('\n');
-    prompt = `Tu es un tuteur. Voici des points faibles d'un étudiant. Crée jusqu'à 5 QCM reformulés pour vérifier s'il les maîtrise désormais.
-Réponds en JSON strict :
+    prompt = `Crée jusqu'à 5 QCM reformulés en français pour vérifier la maîtrise de ces points faibles. JSON strict :
 {
   "items": [
     {
       "question": "Question reformulée ?",
       "options": ["Choix A", "Choix B", "Choix C", "Choix D"],
       "correctIndex": 0,
-      "explanation": "Rappel clair de la notion."
+      "explanation": "Rappel clair."
     }
   ]
 }
@@ -539,7 +591,11 @@ ${wpText}`;
   try {
     const result = await callGeminiJSON(prompt);
     state.quiz.items = Array.isArray(result.items) ? result.items : [];
-    if (!state.quiz.items.length) toast("L'IA n'a renvoyé aucune question. Réessaie.");
+    if (mode === 'gaps') {
+      state.quiz.aiFeedback = { summary: result.summary || '' };
+      state.quiz.submitted = true;
+    }
+    if (!state.quiz.items.length) toast("L'IA n'a renvoyé aucun élément. Réessaie.");
   } catch (err) {
     toast(err.message);
   } finally {
@@ -550,7 +606,7 @@ ${wpText}`;
 
 async function submitExercises() {
   const { mode, items, answers, subjectId, chapterIds } = state.quiz;
-  if (!items.length) return;
+  if (!items.length || mode === 'gaps') return;
 
   if (mode === 'qcm' || mode === 'chrono' || mode === 'weakpoints') {
     let correct = 0;
@@ -572,7 +628,6 @@ async function submitExercises() {
     state.quiz.submitted = true;
     state.quiz.aiFeedback = { scorePercent: percent, correct, total: items.length };
 
-    // Met à jour la barre de progression des chapitres travaillés
     for (const chId of chapterIds) {
       const ch = state.chapters.find((c) => c.id === chId);
       if (ch && percent > (ch.best_score || 0)) {
@@ -583,19 +638,27 @@ async function submitExercises() {
     return;
   }
 
-  // Correction par IA pour Réponse libre & Plan/Problématique
   const selectedChapters = state.chapters.filter((c) => chapterIds.includes(c.id));
-  const courseContext = selectedChapters.map((c) => `${c.title}\n${c.content}`).join('\n\n').slice(0, 22000);
+  const selectedResources = state.resources.filter((r) => state.quiz.resourceIds.includes(r.id) && r.extracted_text);
+  const courseContext = [
+    ...selectedChapters.map((c) => `${c.title}\n${c.content}`),
+    ...selectedResources.map((r) => `${r.title}\n${r.extracted_text}`),
+  ]
+    .join('\n\n')
+    .slice(0, 24000);
+
   const studentSubmission = items
-    .map((it, i) => `Question ${i + 1} : ${it.question}\nPoints attendus : ${(it.expectedPoints || []).join(', ')}\nRéponse de l'étudiant : ${answers[i] || '(vide)'}`)
+    .map(
+      (it, i) =>
+        `Question ${i + 1} : ${it.question}\nPoints attendus : ${(it.expectedPoints || []).join(', ')}\nRéponse : ${answers[i] || '(vide)'}`
+    )
     .join('\n\n');
 
   state.quiz.loading = true;
   renderMain();
 
   try {
-    const prompt = `Tu es un correcteur bienveillant et rigoureux. Corrige la copie ci-dessous en te basant uniquement sur le cours fourni.
-Réponds en JSON strict :
+    const prompt = `Corrige la copie ci-dessous en te basant uniquement sur les sources fournies. Réponds en JSON strict :
 {
   "scorePercent": 75,
   "globalComment": "Synthèse constructive sur 2 phrases.",
@@ -603,14 +666,14 @@ Réponds en JSON strict :
     {
       "questionIndex": 0,
       "scoreOver10": 7,
-      "acquired": ["Ce qui est bien maîtrisé"],
-      "missing": ["Ce qui manque ou est imprécis par rapport au cours"],
-      "modelAnswer": "Proposition synthétique de réponse ou de plan corrigé."
+      "acquired": ["Bien maîtrisé"],
+      "missing": ["À compléter"],
+      "modelAnswer": "Proposition synthétique de corrigé."
     }
   ]
 }
 
-COURS :
+SOURCES :
 ${courseContext}
 
 COPIE :
@@ -628,7 +691,6 @@ ${studentSubmission}`;
       }
     }
 
-    // Enregistre les questions < 6/10 en points faibles
     for (const det of feedback.details || []) {
       if ((det.scoreOver10 ?? 10) < 6 && items[det.questionIndex]) {
         await addWeakPoint({
@@ -649,20 +711,27 @@ ${studentSubmission}`;
 }
 
 /* --- Navigation & Rendu --- */
-function openSubject(subjectId) {
+function openSubject(subjectId, tab = 'course') {
   state.activeView = 'subject';
   state.activeSubjectId = subjectId;
-  const list = state.chapters.filter((c) => c.subject_id === subjectId);
+  state.activeSubjectTab = tab;
+  state.showExtractedText = false;
+  const list = state.chapters.filter((c) => c.subject_id === subjectId && (c.kind || 'course') === 'course');
   state.activeChapterId = list[0]?.id || null;
+  const resList = state.resources.filter((r) => r.subject_id === subjectId && r.category !== 'fiche_externe');
+  state.activeResourceId = resList[0]?.id || null;
   closeMobileSidebar();
   renderAll();
 }
 
-function openExercisesFor(subjectId, chapterId = null) {
+function openExercisesFor(subjectId, { chapterId = null, resourceId = null, mode = null } = {}) {
   state.activeView = 'exercises';
   state.quiz.subjectId = subjectId || state.subjects[0]?.id || '';
-  const chs = state.chapters.filter((c) => c.subject_id === state.quiz.subjectId);
-  state.quiz.chapterIds = chapterId ? [chapterId] : chs.map((c) => c.id);
+  const chs = getCourseChapters(state.quiz.subjectId);
+  const ress = state.resources.filter((r) => r.subject_id === state.quiz.subjectId && r.extracted_text);
+  state.quiz.chapterIds = chapterId ? [chapterId] : resourceId ? [] : chs.map((c) => c.id);
+  state.quiz.resourceIds = resourceId ? [resourceId] : mode === 'gaps' ? ress.map((r) => r.id) : [];
+  if (mode) state.quiz.mode = mode;
   state.quiz.items = [];
   state.quiz.submitted = false;
   closeMobileSidebar();
@@ -720,8 +789,8 @@ function renderMain() {
 /* --- VUE 1 : Tableau de bord --- */
 function renderDashboard(root) {
   const globalPct = getGlobalProgress();
-  const totalChapters = state.chapters.length;
-  const masteredCount = state.chapters.filter((c) => getChapterProgress(c) >= 85).length;
+  const courseChapters = getCourseChapters();
+  const masteredCount = courseChapters.filter((c) => getChapterProgress(c) >= 85).length;
   const pendingWp = state.weakPoints.filter((w) => !w.mastered).length;
 
   root.innerHTML = `
@@ -729,7 +798,7 @@ function renderDashboard(root) {
       <div class="page-header">
         <div>
           <h1 class="page-title">Tableau de bord</h1>
-          <p class="muted" style="margin-top:6px;">Ta progression combine ton avancement de lecture (50 %) et tes résultats aux exercices (50 %).</p>
+          <p class="muted" style="margin-top:6px;">Progression calculée sur tes chapitres de cours (50 % lecture + 50 % exercices) • ${state.resources.length} support(s) profs synchronisé(s).</p>
         </div>
         <div class="row-gap">
           <button class="btn btn-outline" id="dash-add-subject">+ Matière</button>
@@ -737,7 +806,6 @@ function renderDashboard(root) {
         </div>
       </div>
 
-      <!-- Carte progression globale -->
       <section class="paper-card stack-md">
         <div class="row-between">
           <span class="hand-tag">Progression globale</span>
@@ -748,8 +816,8 @@ function renderDashboard(root) {
         </div>
         <div class="grid-3">
           <div class="white-card">
-            <div class="muted">Chapitres déposés</div>
-            <strong style="font-size:1.35rem;">${totalChapters}</strong>
+            <div class="muted">Chapitres de cours</div>
+            <strong style="font-size:1.35rem;">${courseChapters.length}</strong>
           </div>
           <div class="white-card">
             <div class="muted">Chapitres maîtrisés (≥85%)</div>
@@ -762,19 +830,17 @@ function renderDashboard(root) {
         </div>
       </section>
 
-      <!-- Cartes par matière -->
       <section class="stack-md">
-        <div class="row-between">
-          <h2>Mes matières</h2>
-        </div>
+        <h2>Mes matières</h2>
         ${
           !state.subjects.length
-            ? `<div class="paper-card">Commence par ajouter une matière pour déposer tes premiers cours.</div>`
+            ? `<div class="paper-card">Ajoute une matière ou synchronise ton dossier Google Drive pour démarrer.</div>`
             : `<div class="grid-2">
                 ${state.subjects
                   .map((s) => {
                     const pct = getSubjectProgress(s.id);
-                    const chCount = state.chapters.filter((c) => c.subject_id === s.id).length;
+                    const chCount = getCourseChapters(s.id).length;
+                    const resCount = state.resources.filter((r) => r.subject_id === s.id).length;
                     const days = daysUntil(s.exam_date);
                     const examBadge =
                       days !== null
@@ -789,14 +855,14 @@ function renderDashboard(root) {
                           ${examBadge}
                         </div>
                         <div class="row-between muted">
-                          <span>${chCount} chapitre${chCount > 1 ? 's' : ''}</span>
+                          <span>${chCount} chapitre${chCount > 1 ? 's' : ''} • ${resCount} support${resCount > 1 ? 's' : ''}</span>
                           <strong>${pct} %</strong>
                         </div>
                         <div class="progress-track">
                           <div class="progress-fill ${s.color || 'green'}" style="width:${pct}%;"></div>
                         </div>
                         <div class="row-gap" style="margin-top:6px;">
-                          <button class="btn btn-outline btn-sm" data-dash-open="${s.id}">Ouvrir les cours</button>
+                          <button class="btn btn-outline btn-sm" data-dash-open="${s.id}">Ouvrir</button>
                           <button class="btn ${s.color === 'blue' ? 'btn-blue' : 'btn-green'} btn-sm" data-dash-quiz="${s.id}">S'entraîner</button>
                         </div>
                       </div>`;
@@ -814,16 +880,18 @@ function renderDashboard(root) {
   root.querySelectorAll('[data-dash-quiz]').forEach((b) => (b.onclick = () => openExercisesFor(b.dataset.dashQuiz)));
 }
 
-/* --- VUE 2 : Matière & Fiches de cours (style Moodboard image 3) --- */
+/* --- VUE 2 : Matière (3 onglets : Mon Cours / Supports Profs / Fiches) --- */
 function renderSubjectView(root) {
   const subject = state.subjects.find((s) => s.id === state.activeSubjectId);
   if (!subject) {
     state.activeView = 'dashboard';
     return renderDashboard(root);
   }
-  const chapters = state.chapters.filter((c) => c.subject_id === subject.id);
-  const activeCh = chapters.find((c) => c.id === state.activeChapterId) || chapters[0] || null;
-  if (activeCh) state.activeChapterId = activeCh.id;
+
+  const courseChapters = state.chapters.filter((c) => c.subject_id === subject.id && (c.kind || 'course') === 'course');
+  const ficheChapters = state.chapters.filter((c) => c.subject_id === subject.id && c.kind === 'fiche');
+  const supports = state.resources.filter((r) => r.subject_id === subject.id && r.category !== 'fiche_externe');
+  const externalFiches = state.resources.filter((r) => r.subject_id === subject.id && r.category === 'fiche_externe');
   const subPct = getSubjectProgress(subject.id);
 
   root.innerHTML = `
@@ -839,77 +907,136 @@ function renderSubjectView(root) {
           </div>
         </div>
         <div class="row-gap">
-          <button class="btn ${subject.color === 'blue' ? 'btn-blue' : 'btn-green'}" id="btn-quiz-subject">✍️ Exercices sur cette matière</button>
-          <button class="btn btn-outline btn-sm" id="btn-del-subject">Supprimer la matière</button>
+          <button class="btn ${subject.color === 'blue' ? 'btn-blue' : 'btn-green'}" id="btn-quiz-subject">✍️ Exercices</button>
+          ${
+            supports.some((r) => r.extracted_text) && courseChapters.length
+              ? `<button class="btn btn-outline" id="btn-gaps-subject">🔍 Repérer mes oublis</button>`
+              : ''
+          }
+          <button class="btn btn-outline btn-sm" id="btn-del-subject">Supprimer</button>
         </div>
       </div>
 
-      <div class="chapter-layout">
-        <!-- Colonne gauche : chapitres -->
-        <div class="stack-sm">
-          <button class="btn btn-outline" id="btn-new-chapter">+ Nouveau chapitre</button>
-          ${chapters
-            .map((c) => {
-              const pct = getChapterProgress(c);
-              return `
-                <button class="chapter-item ${activeCh?.id === c.id ? 'active' : ''}" data-select-ch="${c.id}">
-                  <strong style="font-size:0.9rem;">${escapeHtml(c.title)}</strong>
-                  <div class="row-between">
-                    <span class="status-badge status-${c.status}">${STATUS_LABELS[c.status]}</span>
-                    <span class="muted" style="font-size:0.78rem;">${pct}%</span>
-                  </div>
-                </button>`;
-            })
-            .join('')}
-        </div>
+      <div class="subject-tabs">
+        <button class="tab-btn ${state.activeSubjectTab === 'course' ? 'active' : ''}" data-subtab="course">
+          📘 Mon Cours <span class="tab-count">${courseChapters.length}</span>
+        </button>
+        <button class="tab-btn ${state.activeSubjectTab === 'supports' ? 'active' : ''}" data-subtab="supports">
+          🎞️ Supports Profs <span class="tab-count">${supports.length}</span>
+        </button>
+        <button class="tab-btn ${state.activeSubjectTab === 'fiches' ? 'active' : ''}" data-subtab="fiches">
+          📌 Fiches & Annexes <span class="tab-count">${ficheChapters.length + externalFiches.length}</span>
+        </button>
+      </div>
 
-        <!-- Colonne droite : fiche papier crème -->
-        <div class="paper-card stack-md">
-          ${
-            !activeCh
-              ? `<p class="muted">Ajoute un chapitre à gauche pour déposer ton cours (texte, Markdown ou PDF).</p>`
-              : `
+      <div id="subject-tab-body"></div>
+    </div>
+  `;
+
+  document.getElementById('btn-quiz-subject').onclick = () => openExercisesFor(subject.id);
+  document.getElementById('btn-gaps-subject')?.addEventListener('click', () =>
+    openExercisesFor(subject.id, { mode: 'gaps' })
+  );
+  document.getElementById('btn-del-subject').onclick = () => deleteSubject(subject.id);
+
+  root.querySelectorAll('[data-subtab]').forEach((btn) => {
+    btn.onclick = () => {
+      state.activeSubjectTab = btn.dataset.subtab;
+      state.showExtractedText = false;
+      renderMain();
+    };
+  });
+
+  const bodyEl = document.getElementById('subject-tab-body');
+  if (state.activeSubjectTab === 'course') {
+    renderChaptersPane(bodyEl, subject, courseChapters, 'course');
+  } else if (state.activeSubjectTab === 'supports') {
+    renderSupportsPane(bodyEl, subject, supports);
+  } else {
+    renderFichesPane(bodyEl, subject, ficheChapters, externalFiches);
+  }
+}
+
+function renderChaptersPane(container, subject, chapters, kind) {
+  const activeCh = chapters.find((c) => c.id === state.activeChapterId) || chapters[0] || null;
+  if (activeCh) state.activeChapterId = activeCh.id;
+
+  container.innerHTML = `
+    <div class="chapter-layout">
+      <div class="stack-sm">
+        <button class="btn btn-outline" id="btn-new-chapter">+ ${kind === 'fiche' ? 'Nouvelle fiche' : 'Nouveau chapitre'}</button>
+        ${chapters
+          .map((c) => {
+            const pct = getChapterProgress(c);
+            return `
+              <button class="chapter-item ${activeCh?.id === c.id ? 'active' : ''}" data-select-ch="${c.id}">
+                <strong style="font-size:0.9rem;">${escapeHtml(c.title)}</strong>
                 <div class="row-between">
-                  <input type="text" id="ch-title-input" value="${escapeHtml(activeCh.title)}" style="font-weight:700;font-size:1.05rem;border:none;background:transparent;padding:0;flex:1;" />
-                  <button class="icon-btn" id="btn-del-chapter" title="Supprimer le chapitre">🗑️</button>
+                  ${
+                    kind === 'course'
+                      ? `<span class="status-badge status-${c.status}">${STATUS_LABELS[c.status]}</span>
+                         <span class="muted" style="font-size:0.78rem;">${pct}%</span>`
+                      : `<span class="muted" style="font-size:0.76rem;">${c.drive_url ? 'Synchronisé Drive' : 'Local'}</span>`
+                  }
                 </div>
+              </button>`;
+          })
+          .join('')}
+      </div>
 
-                <div class="row-between" style="border-top:1px solid var(--border-soft);border-bottom:1px solid var(--border-soft);padding:10px 0;">
-                  <div class="row-gap">
-                    <select id="ch-status-select" style="width:auto;padding:5px 10px;font-size:0.84rem;">
-                      <option value="todo" ${activeCh.status === 'todo' ? 'selected' : ''}>À voir</option>
-                      <option value="in_progress" ${activeCh.status === 'in_progress' ? 'selected' : ''}>En cours</option>
-                      <option value="reviewed" ${activeCh.status === 'reviewed' ? 'selected' : ''}>Lu & fiché</option>
-                    </select>
-                    <span class="muted">Meilleur score : <strong>${activeCh.best_score || 0}%</strong></span>
-                  </div>
-                  <div class="row-gap">
-                    <label class="btn btn-outline btn-sm" style="cursor:pointer;">
-                      📄 Importer PDF / TXT / MD
-                      <input type="file" id="ch-file-import" accept=".pdf,.txt,.md" class="hidden" />
-                    </label>
-                    <button class="btn btn-blue btn-sm" id="btn-quiz-chapter">Quiz sur ce chapitre</button>
-                  </div>
+      <div class="paper-card stack-md">
+        ${
+          !activeCh
+            ? `<p class="muted">Aucun contenu ici. Synchronise ton Google Doc à onglets ou crée un chapitre manuellement.</p>`
+            : `
+              <div class="row-between">
+                <input type="text" id="ch-title-input" value="${escapeHtml(activeCh.title)}" style="font-weight:700;font-size:1.05rem;border:none;background:transparent;padding:0;flex:1;" />
+                <div class="row-gap">
+                  ${
+                    activeCh.drive_url
+                      ? `<a class="btn btn-outline btn-sm" href="${escapeHtml(activeCh.drive_url)}" target="_blank" rel="noopener">Ouvrir l'onglet Docs ↗</a>`
+                      : ''
+                  }
+                  <button class="icon-btn" id="btn-del-chapter" title="Supprimer">🗑️</button>
                 </div>
+              </div>
 
-                <textarea id="ch-content-input" class="course-editor" placeholder="Colle ton cours ici ou importe un fichier PDF / Markdown...">${escapeHtml(activeCh.content || '')}</textarea>
-
-                <div class="row-between muted" style="font-size:0.8rem;">
-                  <span id="save-indicator">Enregistré automatiquement</span>
-                  <span>${(activeCh.content || '').length} caractères</span>
+              <div class="row-between" style="border-top:1px solid var(--border-soft);border-bottom:1px solid var(--border-soft);padding:10px 0;">
+                <div class="row-gap">
+                  ${
+                    kind === 'course'
+                      ? `<select id="ch-status-select" style="width:auto;padding:5px 10px;font-size:0.84rem;">
+                          <option value="todo" ${activeCh.status === 'todo' ? 'selected' : ''}>À voir</option>
+                          <option value="in_progress" ${activeCh.status === 'in_progress' ? 'selected' : ''}>En cours</option>
+                          <option value="reviewed" ${activeCh.status === 'reviewed' ? 'selected' : ''}>Lu & fiché</option>
+                        </select>
+                        <span class="muted">Meilleur score : <strong>${activeCh.best_score || 0}%</strong></span>`
+                      : `<span class="muted">Fiche de révision (ne modifie pas la jauge de cours)</span>`
+                  }
                 </div>
-              `
-          }
-        </div>
+                <div class="row-gap">
+                  <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                    📄 Importer fichier
+                    <input type="file" id="ch-file-import" accept=".pdf,.txt,.md" class="hidden" />
+                  </label>
+                  <button class="btn btn-blue btn-sm" id="btn-quiz-chapter">Quiz sur cet onglet</button>
+                </div>
+              </div>
+
+              <textarea id="ch-content-input" class="course-editor" placeholder="Colle ton cours ici ou synchronise ton Google Doc...">${escapeHtml(activeCh.content || '')}</textarea>
+
+              <div class="row-between muted" style="font-size:0.8rem;">
+                <span id="save-indicator">${activeCh.drive_url ? 'Synchronisé depuis Google Docs (édite idéalement dans Docs)' : 'Enregistré automatiquement'}</span>
+                <span>${(activeCh.content || '').length} caractères</span>
+              </div>
+            `
+        }
       </div>
     </div>
   `;
 
-  document.getElementById('btn-new-chapter').onclick = () => createChapter(subject.id);
-  document.getElementById('btn-quiz-subject').onclick = () => openExercisesFor(subject.id);
-  document.getElementById('btn-del-subject').onclick = () => deleteSubject(subject.id);
-
-  root.querySelectorAll('[data-select-ch]').forEach((b) => {
+  document.getElementById('btn-new-chapter').onclick = () => createChapter(subject.id, kind);
+  container.querySelectorAll('[data-select-ch]').forEach((b) => {
     b.onclick = () => {
       state.activeChapterId = b.dataset.selectCh;
       renderMain();
@@ -926,7 +1053,6 @@ function renderSubjectView(root) {
         await updateChapter(activeCh.id, {
           title: document.getElementById('ch-title-input').value.trim() || 'Sans titre',
           content: document.getElementById('ch-content-input').value,
-          status: document.getElementById('ch-status-select').value,
         });
         if (ind) ind.textContent = 'Enregistré ✓';
         renderSidebar();
@@ -935,12 +1061,12 @@ function renderSubjectView(root) {
 
     document.getElementById('ch-title-input').addEventListener('input', scheduleSave);
     document.getElementById('ch-content-input').addEventListener('input', scheduleSave);
-    document.getElementById('ch-status-select').addEventListener('change', async (e) => {
+    document.getElementById('ch-status-select')?.addEventListener('change', async (e) => {
       await updateChapter(activeCh.id, { status: e.target.value });
       renderAll();
     });
     document.getElementById('btn-del-chapter').onclick = () => deleteChapter(activeCh.id);
-    document.getElementById('btn-quiz-chapter').onclick = () => openExercisesFor(subject.id, activeCh.id);
+    document.getElementById('btn-quiz-chapter').onclick = () => openExercisesFor(subject.id, { chapterId: activeCh.id });
 
     document.getElementById('ch-file-import').addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
@@ -951,7 +1077,7 @@ function renderSubjectView(root) {
         const area = document.getElementById('ch-content-input');
         area.value = area.value ? area.value + '\n\n' + extracted : extracted;
         await updateChapter(activeCh.id, { content: area.value });
-        toast('Cours importé avec succès.');
+        toast('Fichier importé.');
         renderMain();
       } catch (err) {
         toast('Erreur import : ' + err.message);
@@ -960,30 +1086,125 @@ function renderSubjectView(root) {
   }
 }
 
-/* --- VUE 3 : Générateur d'exercices IA --- */
+function renderSupportsPane(container, subject, supports) {
+  const activeRes = supports.find((r) => r.id === state.activeResourceId) || supports[0] || null;
+  if (activeRes) state.activeResourceId = activeRes.id;
+
+  if (!supports.length) {
+    container.innerHTML = `
+      <div class="paper-card stack-sm">
+        <strong>Aucun support prof synchronisé dans cette matière</strong>
+        <p class="muted">Dépose les PowerPoints, Google Slides ou PDF de tes profs dans le dossier Drive de cette matière (ou dans <code>00_A_TRIER</code>), puis lance une synchro.</p>
+      </div>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="chapter-layout">
+      <div class="stack-sm">
+        ${supports
+          .map(
+            (r) => `
+          <button class="chapter-item ${activeRes?.id === r.id ? 'active' : ''}" data-select-res="${r.id}">
+            <strong style="font-size:0.88rem;word-break:break-word;">${escapeHtml(r.title)}</strong>
+            <div class="row-between">
+              <span class="status-badge cat-${r.category}">${CATEGORY_LABELS[r.category] || 'Support'}</span>
+              <span class="muted" style="font-size:0.74rem;">${r.extracted_text ? 'IA prête' : 'Aperçu'}</span>
+            </div>
+          </button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="paper-card stack-md">
+        <div class="row-between">
+          <strong>${escapeHtml(activeRes.title)}</strong>
+          <div class="row-gap">
+            ${
+              activeRes.extracted_text
+                ? `<button class="btn btn-outline btn-sm" id="btn-toggle-extracted">${
+                    state.showExtractedText ? '🎞️ Visionneuse' : '📝 Texte extrait'
+                  }</button>
+                   <button class="btn btn-blue btn-sm" id="btn-quiz-res">✍️ Quiz sur ce support</button>`
+                : ''
+            }
+            <a class="btn btn-outline btn-sm" href="${escapeHtml(activeRes.drive_url)}" target="_blank" rel="noopener">Ouvrir dans Drive ↗</a>
+          </div>
+        </div>
+
+        ${
+          state.showExtractedText && activeRes.extracted_text
+            ? `<div class="extracted-box">${escapeHtml(activeRes.extracted_text)}</div>`
+            : `<iframe class="drive-viewer" src="${escapeHtml(activeRes.preview_url)}" allow="autoplay" title="Visionneuse Drive"></iframe>
+               <p class="muted" style="font-size:0.78rem;">Astuce : si l'aperçu demande une connexion, assure-toi d'être connecté à ton compte Google dans ce navigateur (ou clique sur « Ouvrir dans Drive ↗ »).</p>`
+        }
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-select-res]').forEach((b) => {
+    b.onclick = () => {
+      state.activeResourceId = b.dataset.selectRes;
+      state.showExtractedText = false;
+      renderMain();
+    };
+  });
+
+  document.getElementById('btn-toggle-extracted')?.addEventListener('click', () => {
+    state.showExtractedText = !state.showExtractedText;
+    renderMain();
+  });
+
+  document.getElementById('btn-quiz-res')?.addEventListener('click', () => {
+    openExercisesFor(subject.id, { resourceId: activeRes.id });
+  });
+}
+
+function renderFichesPane(container, subject, ficheChapters, externalFiches) {
+  container.innerHTML = `<div class="stack-lg"><div id="fiches-docs-pane"></div><div id="fiches-ext-pane"></div></div>`;
+  renderChaptersPane(document.getElementById('fiches-docs-pane'), subject, ficheChapters, 'fiche');
+
+  if (externalFiches.length) {
+    document.getElementById('fiches-ext-pane').innerHTML = `
+      <div class="stack-sm">
+        <h3>Fiches PDF / Drive externes</h3>
+        <div class="grid-2">
+          ${externalFiches
+            .map(
+              (f) => `
+            <div class="paper-card row-between">
+              <strong>${escapeHtml(f.title)}</strong>
+              <a class="btn btn-outline btn-sm" href="${escapeHtml(f.drive_url)}" target="_blank" rel="noopener">Ouvrir ↗</a>
+            </div>`
+            )
+            .join('')}
+        </div>
+      </div>`;
+  }
+}
+
+/* --- VUE 3 : Exercices IA (+ Repérer mes oublis) --- */
 function renderExercisesView(root) {
   if (!state.quiz.subjectId && state.subjects[0]) {
     state.quiz.subjectId = state.subjects[0].id;
-    state.quiz.chapterIds = state.chapters
-      .filter((c) => c.subject_id === state.quiz.subjectId)
-      .map((c) => c.id);
+    state.quiz.chapterIds = getCourseChapters(state.quiz.subjectId).map((c) => c.id);
   }
   const chList = state.chapters.filter((c) => c.subject_id === state.quiz.subjectId);
+  const resList = state.resources.filter((r) => r.subject_id === state.quiz.subjectId && r.extracted_text);
 
   root.innerHTML = `
     <div class="stack-lg">
       <div class="page-header">
         <div>
           <h1 class="page-title blue">Exercices sur mesure</h1>
-          <p class="muted" style="margin-top:6px;">L'IA génère les questions strictement à partir de tes notes sélectionnées.</p>
+          <p class="muted" style="margin-top:6px;">Croise tes chapitres et les supports de tes profs pour générer des quiz ou détecter ce que tu n'as pas recopié.</p>
         </div>
       </div>
 
-      <!-- Configuration de session -->
       <section class="paper-card stack-md">
         <div class="grid-2">
           <label class="field">
-            <span>1. Matière à travailler</span>
+            <span>1. Matière</span>
             <select id="quiz-subject-select">
               ${state.subjects
                 .map((s) => `<option value="${s.id}" ${s.id === state.quiz.subjectId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`)
@@ -997,6 +1218,7 @@ function renderExercisesView(root) {
               <option value="chrono" ${state.quiz.mode === 'chrono' ? 'selected' : ''}>Dates, personnages & chronologie</option>
               <option value="open" ${state.quiz.mode === 'open' ? 'selected' : ''}>Questions de cours (réponse libre corrigée)</option>
               <option value="plan" ${state.quiz.mode === 'plan' ? 'selected' : ''}>Entraînement Plan & Problématique</option>
+              <option value="gaps" ${state.quiz.mode === 'gaps' ? 'selected' : ''}>🔍 Repérer mes oublis (Mon cours vs Supports profs)</option>
               <option value="weakpoints" ${state.quiz.mode === 'weakpoints' ? 'selected' : ''}>Révision de mes points faibles</option>
             </select>
           </label>
@@ -1005,16 +1227,16 @@ function renderExercisesView(root) {
         ${
           state.quiz.mode !== 'weakpoints'
             ? `<div class="stack-sm">
-                <span style="font-size:0.85rem;font-weight:600;">3. Chapitres inclus</span>
+                <span style="font-size:0.85rem;font-weight:600;">3. Chapitres / Fiches (Mon Cours)</span>
                 <div class="row-gap">
                   ${
                     !chList.length
-                      ? `<span class="muted">Aucun chapitre dans cette matière.</span>`
+                      ? `<span class="muted">Aucun chapitre.</span>`
                       : chList
                           .map((c) => {
                             const checked = state.quiz.chapterIds.includes(c.id);
                             return `
-                              <label class="white-card" style="padding:7px 12px;cursor:pointer;display:inline-flex;align-items:center;gap:8px;font-size:0.85rem;">
+                              <label class="white-card" style="padding:6px 11px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;font-size:0.84rem;">
                                 <input type="checkbox" data-quiz-ch="${c.id}" ${checked ? 'checked' : ''} />
                                 ${escapeHtml(c.title)}
                               </label>`;
@@ -1022,27 +1244,45 @@ function renderExercisesView(root) {
                           .join('')
                   }
                 </div>
-              </div>`
-            : `<div class="callout callout-blue">Mode ciblé : les questions seront créées à partir de tes erreurs enregistrées dans <strong>Points faibles</strong>.</div>`
+              </div>
+
+              ${
+                resList.length
+                  ? `<div class="stack-sm">
+                      <span style="font-size:0.85rem;font-weight:600;">4. Supports Profs inclus (Diapos / PDF)</span>
+                      <div class="row-gap">
+                        ${resList
+                          .map((r) => {
+                            const checked = state.quiz.resourceIds.includes(r.id);
+                            return `
+                              <label class="white-card" style="padding:6px 11px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;font-size:0.84rem;">
+                                <input type="checkbox" data-quiz-res="${r.id}" ${checked ? 'checked' : ''} />
+                                ${escapeHtml(r.title)}
+                              </label>`;
+                          })
+                          .join('')}
+                      </div>
+                    </div>`
+                  : ''
+              }`
+            : `<div class="callout callout-blue">Questions générées à partir de tes erreurs mémorisées dans <strong>Points faibles</strong>.</div>`
         }
 
         <div>
           <button class="btn btn-green" id="btn-generate-quiz" ${state.quiz.loading ? 'disabled' : ''}>
-            ${state.quiz.loading ? 'Génération en cours...' : '✨ Générer la session'}
+            ${state.quiz.loading ? 'Analyse en cours...' : state.quiz.mode === 'gaps' ? '🔍 Comparer avec les supports profs' : '✨ Générer la session'}
           </button>
         </div>
       </section>
 
-      <!-- Zone d'exercice -->
       ${renderQuizBody()}
     </div>
   `;
 
   document.getElementById('quiz-subject-select')?.addEventListener('change', (e) => {
     state.quiz.subjectId = e.target.value;
-    state.quiz.chapterIds = state.chapters
-      .filter((c) => c.subject_id === state.quiz.subjectId)
-      .map((c) => c.id);
+    state.quiz.chapterIds = getCourseChapters(state.quiz.subjectId).map((c) => c.id);
+    state.quiz.resourceIds = [];
     state.quiz.items = [];
     state.quiz.submitted = false;
     renderMain();
@@ -1050,6 +1290,9 @@ function renderExercisesView(root) {
 
   document.getElementById('quiz-mode-select')?.addEventListener('change', (e) => {
     state.quiz.mode = e.target.value;
+    if (state.quiz.mode === 'gaps' && !state.quiz.resourceIds.length) {
+      state.quiz.resourceIds = resList.map((r) => r.id);
+    }
     state.quiz.items = [];
     state.quiz.submitted = false;
     renderMain();
@@ -1063,9 +1306,16 @@ function renderExercisesView(root) {
     });
   });
 
+  root.querySelectorAll('[data-quiz-res]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const id = cb.dataset.quizRes;
+      if (cb.checked && !state.quiz.resourceIds.includes(id)) state.quiz.resourceIds.push(id);
+      if (!cb.checked) state.quiz.resourceIds = state.quiz.resourceIds.filter((x) => x !== id);
+    });
+  });
+
   document.getElementById('btn-generate-quiz')?.addEventListener('click', generateExercises);
 
-  // Listeners des réponses QCM
   root.querySelectorAll('[data-qcm-pick]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.quiz.submitted) return;
@@ -1075,10 +1325,25 @@ function renderExercisesView(root) {
     });
   });
 
-  // Listeners des réponses libres
   root.querySelectorAll('[data-open-ans]').forEach((ta) => {
     ta.addEventListener('input', () => {
       state.quiz.answers[Number(ta.dataset.openAns)] = ta.value;
+    });
+  });
+
+  root.querySelectorAll('[data-add-gap-wp]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const item = state.quiz.items[Number(btn.dataset.addGapWp)];
+      if (!item) return;
+      await addWeakPoint({
+        subjectId: state.quiz.subjectId,
+        chapterId: state.quiz.chapterIds[0] || null,
+        question: `[Oubli cours] ${item.topic}`,
+        expectedAnswer: item.missingDetail,
+        note: item.source ? `Source : ${item.source}` : '',
+      });
+      btn.disabled = true;
+      btn.textContent = '✓ Ajouté aux points faibles';
     });
   });
 
@@ -1087,10 +1352,35 @@ function renderExercisesView(root) {
 
 function renderQuizBody() {
   const { loading, items, mode, answers, submitted, aiFeedback } = state.quiz;
-  if (loading) {
-    return `<div class="paper-card">Analyse de ton cours et préparation des exercices...</div>`;
-  }
+  if (loading) return `<div class="paper-card">Analyse de tes documents en cours...</div>`;
   if (!items.length) return '';
+
+  if (mode === 'gaps') {
+    return `
+      <section class="stack-md">
+        ${
+          aiFeedback?.summary
+            ? `<div class="paper-card callout-blue"><strong>Bilan comparatif :</strong> ${escapeHtml(aiFeedback.summary)}</div>`
+            : ''
+        }
+        ${items
+          .map(
+            (it, idx) => `
+          <div class="paper-card stack-sm">
+            <div class="row-between">
+              <strong>${escapeHtml(it.topic)}</strong>
+              <span class="status-badge ${it.importance === 'Essentiel' ? 'status-in_progress' : 'status-todo'}">${escapeHtml(it.importance || 'À noter')}</span>
+            </div>
+            <p>${escapeHtml(it.missingDetail)}</p>
+            <div class="row-between">
+              <span class="muted">${it.source ? 'Source : ' + escapeHtml(it.source) : ''}</span>
+              <button class="btn btn-outline btn-sm" data-add-gap-wp="${idx}">+ Ajouter aux points faibles</button>
+            </div>
+          </div>`
+          )
+          .join('')}
+      </section>`;
+  }
 
   const isChoice = mode === 'qcm' || mode === 'chrono' || mode === 'weakpoints';
 
@@ -1100,7 +1390,7 @@ function renderQuizBody() {
         submitted && aiFeedback
           ? `<div class="paper-card callout-green">
               <div class="row-between">
-                <strong>Résultat de la session : ${aiFeedback.scorePercent} %</strong>
+                <strong>Résultat : ${aiFeedback.scorePercent} %</strong>
                 <span class="hand-tag">Progression mise à jour</span>
               </div>
               ${aiFeedback.globalComment ? `<p style="margin-top:8px;">${escapeHtml(aiFeedback.globalComment)}</p>` : ''}
@@ -1125,11 +1415,7 @@ function renderQuizBody() {
                     })
                     .join('')}
                 </div>
-                ${
-                  submitted && it.explanation
-                    ? `<div class="callout callout-blue">${escapeHtml(it.explanation)}</div>`
-                    : ''
-                }
+                ${submitted && it.explanation ? `<div class="callout callout-blue">${escapeHtml(it.explanation)}</div>` : ''}
               </div>`;
           }
 
@@ -1147,16 +1433,8 @@ function renderQuizBody() {
                       <div class="callout callout-green">
                         <strong>Note : ${det.scoreOver10}/10</strong> — Acquis : ${escapeHtml((det.acquired || []).join(' • ') || '—')}
                       </div>
-                      ${
-                        det.missing?.length
-                          ? `<div class="callout callout-blue"><strong>À compléter :</strong> ${escapeHtml(det.missing.join(' • '))}</div>`
-                          : ''
-                      }
-                      ${
-                        det.modelAnswer
-                          ? `<div class="white-card"><strong>Corrigé synthétique :</strong><br/>${escapeHtml(det.modelAnswer)}</div>`
-                          : ''
-                      }
+                      ${det.missing?.length ? `<div class="callout callout-blue"><strong>À compléter :</strong> ${escapeHtml(det.missing.join(' • '))}</div>` : ''}
+                      ${det.modelAnswer ? `<div class="white-card"><strong>Corrigé synthétique :</strong><br/>${escapeHtml(det.modelAnswer)}</div>` : ''}
                     </div>`
                   : ''
               }
@@ -1164,11 +1442,7 @@ function renderQuizBody() {
         })
         .join('')}
 
-      ${
-        !submitted
-          ? `<div><button class="btn btn-blue" id="btn-submit-quiz">Valider & corriger</button></div>`
-          : ''
-      }
+      ${!submitted ? `<div><button class="btn btn-blue" id="btn-submit-quiz">Valider & corriger</button></div>` : ''}
     </section>
   `;
 }
@@ -1183,18 +1457,14 @@ function renderWeakPointsView(root) {
       <div class="page-header">
         <div>
           <h1 class="page-title">Points faibles à consolider</h1>
-          <p class="muted" style="margin-top:6px;">Chaque erreur en exercice est mémorisée ici pour être retravaillée.</p>
+          <p class="muted" style="margin-top:6px;">Tes erreurs aux exercices et les oublis détectés dans tes cours sont centralisés ici.</p>
         </div>
-        ${
-          pending.length
-            ? `<button class="btn btn-blue" id="btn-drill-wp">🎯 Lancer un quiz sur ces erreurs</button>`
-            : ''
-        }
+        ${pending.length ? `<button class="btn btn-blue" id="btn-drill-wp">🎯 Lancer un quiz sur ces erreurs</button>` : ''}
       </div>
 
       ${
         !pending.length
-          ? `<div class="paper-card">Aucun point faible en attente. Continue comme ça !</div>`
+          ? `<div class="paper-card">Aucun point faible en attente.</div>`
           : `<div class="stack-sm">
               ${pending
                 .map((w) => {
@@ -1256,6 +1526,8 @@ function openModal(id) {
     document.getElementById('cfg-gemini-key').value = state.config.geminiKey || '';
     document.getElementById('cfg-supabase-url').value = state.config.supabaseUrl || '';
     document.getElementById('cfg-supabase-key').value = state.config.supabaseKey || '';
+    document.getElementById('cfg-drive-sync-url').value = state.config.driveSyncUrl || '';
+    document.getElementById('cfg-drive-sync-secret').value = state.config.driveSyncSecret || '';
     updateSyncIndicator();
   }
   document.getElementById(id).classList.remove('hidden');
@@ -1270,7 +1542,6 @@ function closeMobileSidebar() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  // Navigation latérale
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeView = btn.dataset.view;
@@ -1281,15 +1552,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('btn-open-subject-modal').onclick = () => openModal('modal-subject');
   document.getElementById('btn-open-settings').onclick = () => openModal('modal-settings');
-  document.getElementById('mobile-open-sidebar').onclick = () =>
-    document.getElementById('sidebar').classList.add('open');
+  document.getElementById('btn-drive-sync').onclick = triggerDriveSync;
+  document.getElementById('mobile-open-sidebar').onclick = () => document.getElementById('sidebar').classList.add('open');
   document.getElementById('mobile-close-sidebar').onclick = closeMobileSidebar;
 
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
   });
 
-  // Création matière
   document.getElementById('form-subject').addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = document.getElementById('input-subject-name').value.trim();
@@ -1301,27 +1571,27 @@ document.addEventListener('DOMContentLoaded', () => {
     closeModal('modal-subject');
   });
 
-  // Sauvegarde Paramètres
   document.getElementById('form-settings').addEventListener('submit', async (e) => {
     e.preventDefault();
     state.config = {
       geminiKey: document.getElementById('cfg-gemini-key').value.trim(),
       supabaseUrl: document.getElementById('cfg-supabase-url').value.trim(),
       supabaseKey: document.getElementById('cfg-supabase-key').value.trim(),
+      driveSyncUrl: document.getElementById('cfg-drive-sync-url').value.trim(),
+      driveSyncSecret: document.getElementById('cfg-drive-sync-secret').value.trim(),
     };
     saveConfig();
     toast('Configuration enregistrée.');
     await initSupabase();
   });
 
-  // Authentification Supabase
   document.getElementById('btn-auth-signup').onclick = async () => {
     if (!state.supabase) return;
     const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
     const { error } = await state.supabase.auth.signUp({ email, password });
     if (error) return toast('Erreur inscription : ' + error.message);
-    toast('Compte créé ! Vérifie tes e-mails si la confirmation est activée, puis connecte-toi.');
+    toast('Compte créé ! Connecte-toi maintenant.');
   };
 
   document.getElementById('btn-auth-login').onclick = async () => {
@@ -1348,10 +1618,9 @@ document.addEventListener('DOMContentLoaded', () => {
     toast('Déconnecté.');
   };
 
-  // Export JSON
   document.getElementById('btn-export-json').onclick = () => {
     const blob = new Blob(
-      [JSON.stringify({ subjects: state.subjects, chapters: state.chapters, weakPoints: state.weakPoints }, null, 2)],
+      [JSON.stringify({ subjects: state.subjects, chapters: state.chapters, resources: state.resources, weakPoints: state.weakPoints }, null, 2)],
       { type: 'application/json' }
     );
     const a = document.createElement('a');
